@@ -1,6 +1,12 @@
 const { expect } = require('chai')
 const { Sequelize } = require('sequelize')
 const sinon = require('sinon')
+const axios = require('axios')
+const express = require('express')
+const fs = require('fs')
+const os = require('os')
+const Path = require('path')
+const { pipeline } = require('stream/promises')
 
 const Database = require('../../../server/Database')
 const ApiRouter = require('../../../server/routers/ApiRouter')
@@ -8,6 +14,7 @@ const LibraryItemController = require('../../../server/controllers/LibraryItemCo
 const ApiCacheManager = require('../../../server/managers/ApiCacheManager')
 const Auth = require('../../../server/Auth')
 const Logger = require('../../../server/Logger')
+const archiver = require('../../../server/libs/archiver')
 
 describe('LibraryItemController', () => {
   /** @type {ApiRouter} */
@@ -297,6 +304,97 @@ describe('LibraryItemController', () => {
       }
       await LibraryItemController.batchDelete.bind(apiRouter)(fakeReq, fakeRes)
       expect(fakeRes.sendStatus.calledWith(403)).to.be.true
+    })
+  })
+
+  describe('ebook files with overlay audio', () => {
+    let folder
+    let epubPath
+    let server
+    let user
+    let media
+    let ebookFile
+
+    beforeEach(async () => {
+      folder = fs.mkdtempSync(Path.join(os.tmpdir(), 'abs-ebook-test-'))
+      epubPath = Path.join(folder, 'book.epub')
+      const archive = archiver('zip')
+      archive.append('application/epub+zip', { name: 'mimetype', store: true })
+      archive.append('<smil><body><par><text src="one.html#s0"/><audio src="one.mp3"/></par></body></smil>', { name: 'one.smil' })
+      archive.append('x'.repeat(5000), { name: 'one.mp3', store: true })
+      archive.finalize()
+      await pipeline(archive, fs.createWriteStream(epubPath))
+
+      user = { username: 'test', canDownload: true }
+      ebookFile = { isEBookFile: true, metadata: { path: epubPath, filename: 'book.epub' } }
+      media = { title: 'Test Book', hasAudioTracks: true, ebookFile }
+
+      const app = express()
+      app.use((req, res, next) => {
+        req.user = user
+        req.libraryFile = ebookFile
+        req.libraryItem = { isBook: true, media, getLibraryFileWithIno: (ino) => (ino === '1' ? ebookFile : null) }
+        next()
+      })
+      app.get('/ebook/:fileid?', LibraryItemController.getEBookFile.bind(apiRouter))
+      app.get('/file/:fileid/download', LibraryItemController.downloadLibraryFile.bind(apiRouter))
+      server = app.listen(0, '127.0.0.1')
+      await new Promise((resolve) => server.once('listening', resolve))
+    })
+
+    afterEach(async () => {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+      fs.readdirSync(folder).forEach((name) => fs.unlinkSync(Path.join(folder, name)))
+      fs.rmdirSync(folder)
+    })
+
+    async function get(path) {
+      const { status, headers, data } = await axios.get(`http://127.0.0.1:${server.address().port}${path}`, { responseType: 'arraybuffer', validateStatus: () => true })
+      return { status, headers, body: data }
+    }
+
+    it('sends the whole file unless asked to leave out the audio', async () => {
+      const file = fs.readFileSync(epubPath)
+      for (const path of ['/ebook', '/ebook/1', '/file/1/download']) {
+        const { status, body } = await get(path)
+        expect(status).to.equal(200)
+        expect(body.equals(file)).to.be.true
+      }
+    })
+
+    it('leaves out the audio when asked to', async () => {
+      for (const path of ['/ebook', '/ebook/1', '/file/1/download']) {
+        const { status, headers, body } = await get(`${path}?noOverlayAudio=1`)
+        expect(status).to.equal(200)
+        expect(headers['content-type']).to.equal('application/epub+zip')
+        expect(Number(headers['content-length'])).to.equal(body.length)
+        expect(body.includes('one.smil')).to.be.true
+        expect(body.length).to.be.lessThan(5000)
+      }
+      const { headers } = await get('/file/1/download?noOverlayAudio=1')
+      expect(headers['content-disposition']).to.equal('attachment; filename="book.epub"')
+    })
+
+    it('sends the whole file when the book has no audio tracks', async () => {
+      media.hasAudioTracks = false
+      const { body } = await get('/ebook?noOverlayAudio=1')
+      expect(body.equals(fs.readFileSync(epubPath))).to.be.true
+    })
+
+    it('sends the whole file when the epub cannot be read', async () => {
+      const warn = sinon.stub(Logger, 'warn')
+      fs.writeFileSync(epubPath, 'not a zip')
+      const { status, body } = await get('/ebook?noOverlayAudio=1')
+      expect(status).to.equal(200)
+      expect(body.toString()).to.equal('not a zip')
+      expect(warn.calledOnce).to.be.true
+    })
+
+    it('returns 403 for a download when the user lacks canDownload', async () => {
+      sinon.stub(Logger, 'error')
+      user.canDownload = false
+      expect((await get('/file/1/download?noOverlayAudio=1')).status).to.equal(403)
     })
   })
 })

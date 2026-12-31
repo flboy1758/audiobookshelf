@@ -1,5 +1,6 @@
 const { Request, Response, NextFunction } = require('express')
 const Path = require('path')
+const { pipeline } = require('stream/promises')
 const fs = require('../libs/fsExtra')
 const cron = require('../libs/nodeCron')
 const uaParserJs = require('../libs/uaParser')
@@ -8,6 +9,7 @@ const SocketAuthority = require('../SocketAuthority')
 const Database = require('../Database')
 
 const zipHelpers = require('../utils/zipHelpers')
+const { getEpubWithoutOverlayAudio } = require('../utils/epubHelpers')
 const { reqSupportsWebp, clampPositiveInt, isUUID } = require('../utils/index')
 const globals = require('../utils/globals')
 const { ScanResult, AudioMimeType } = require('../utils/constants')
@@ -158,6 +160,38 @@ class LibraryItemController {
         return res.status(500).send('Download failed')
       }
     }
+  }
+
+  /**
+   * Send an epub without the audio of its media overlays, for clients that play the audio tracks of the book instead.
+   * Only when requested with the query parameter noOverlayAudio=1 and the book has audio tracks.
+   *
+   * @param {LibraryItemControllerRequest} req
+   * @param {Response} res
+   * @param {string} ebookFilePath
+   * @param {string} [downloadFilename] - set to send the file as an attachment
+   * @returns {Promise<boolean>} false if nothing was sent and the whole file should be sent instead
+   */
+  static async sendEpubWithoutOverlayAudio(req, res, ebookFilePath, downloadFilename = null) {
+    if (req.query.noOverlayAudio !== '1' || !req.libraryItem.isBook || !req.libraryItem.media.hasAudioTracks) return false
+    if (Path.extname(ebookFilePath).toLowerCase() !== '.epub') return false
+
+    const epub = await getEpubWithoutOverlayAudio(ebookFilePath).catch((error) => {
+      Logger.warn(`[LibraryItemController] Sending the whole epub because its audio could not be left out "${ebookFilePath}"`, error)
+      return null
+    })
+    if (!epub) return false
+
+    if (downloadFilename) res.attachment(downloadFilename)
+    res.set({ 'Content-Type': 'application/epub+zip', 'Content-Length': epub.size })
+    try {
+      await pipeline(epub.createStream(), res)
+      Logger.info(`[LibraryItemController] Sent epub without its audio "${ebookFilePath}" (${epub.size} bytes)`)
+    } catch (error) {
+      Logger.error(`[LibraryItemController] Failed to send epub without its audio "${ebookFilePath}"`, error)
+      LibraryItemController.handleDownloadError(error, res)
+    }
+    return true
   }
 
   /**
@@ -1091,6 +1125,9 @@ class LibraryItemController {
    * GET api/items/:id/file/:fileid/download
    * Same as GET api/items/:id/file/:fileid but allows logging and restricting downloads
    *
+   * Optional query params:
+   * ?noOverlayAudio=1 to leave out the audio of a read-along epub when the book has audio tracks
+   *
    * @param {LibraryItemControllerRequestWithFile} req
    * @param {Response} res
    */
@@ -1104,6 +1141,8 @@ class LibraryItemController {
     }
 
     Logger.info(`[LibraryItemController] User "${req.user.username}" requested download for item "${req.libraryItem.media.title}" file at "${libraryFile.metadata.path}"`)
+
+    if (await LibraryItemController.sendEpubWithoutOverlayAudio(req, res, libraryFile.metadata.path, libraryFile.metadata.filename)) return
 
     if (global.XAccel) {
       const encodedURI = encodeUriPath(global.XAccel + libraryFile.metadata.path)
@@ -1139,6 +1178,9 @@ class LibraryItemController {
    * fileid is only required when reading a supplementary ebook
    * when no fileid is passed in the primary ebook will be returned
    *
+   * Optional query params:
+   * ?noOverlayAudio=1 to leave out the audio of a read-along epub when the book has audio tracks
+   *
    * @param {LibraryItemControllerRequest} req
    * @param {Response} res
    */
@@ -1161,6 +1203,8 @@ class LibraryItemController {
     const ebookFilePath = ebookFile.metadata.path
 
     Logger.info(`[LibraryItemController] User "${req.user.username}" requested download for item "${req.libraryItem.media.title}" ebook at "${ebookFilePath}"`)
+
+    if (await LibraryItemController.sendEpubWithoutOverlayAudio(req, res, ebookFilePath)) return
 
     if (global.XAccel) {
       const encodedURI = encodeUriPath(global.XAccel + ebookFilePath)
