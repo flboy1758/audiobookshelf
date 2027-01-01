@@ -109,6 +109,35 @@ describe('Books with the audio in the epub', () => {
       for (const track of item.getTrackList()) expect(track.contentUrl).to.match(/\/file\/[a-z0-9]+$/)
     })
 
+    it('unpacks audio that is compressed, until the book has audio files', async () => {
+      const cachePath = Path.join(global.MetadataPath, 'cache/epub-audio')
+      const path = await epub('Author/Book/Book.epub', narrated, { compressed: true })
+      const bytes = fs.readFileSync(path)
+      let [item] = await scan()
+      expect(getFilenames(item)).to.deep.equal(['00001-00002.mp4', '00001-00003.mp4'])
+      expect(getChapters(item)).to.have.length(2)
+      const unpackedFolder = Path.join(cachePath, fs.readdirSync(cachePath)[0])
+      expect(fs.readdirSync(unpackedFolder)).to.have.length(2)
+      expect(fs.readFileSync(path).equals(bytes)).to.equal(true)
+
+      fs.utimesSync(unpackedFolder, 1, 1)
+      await scan(true)
+      expect(fs.existsSync(unpackedFolder)).to.equal(true)
+      write('Author/Book/Book.m4b')
+      ;[item] = await scan()
+      expect(getFilenames(item)).to.deep.equal(['Book.m4b'])
+      expect(fs.existsSync(unpackedFolder)).to.equal(false)
+    })
+
+    it('finds compressed audio of epubs that were checked before it was supported', async () => {
+      await epub('Author/Book/Book.epub', narrated, { compressed: true })
+      const [before] = await scan()
+      await before.media.update({ audioFiles: [], chapters: [], duration: 0 })
+      await before.update({ extraData: { epubAudioVersion: 1 } })
+      const [item] = await scan()
+      expect([item.media.audioFiles.length, item.extraData.epubAudioVersion]).to.deep.equal([2, 2])
+    })
+
     it('does not change anything when scanned again', async () => {
       await epub('Author/Book/Book.epub')
       const [before] = await scan()
@@ -129,7 +158,7 @@ describe('Books with the audio in the epub', () => {
       items = await scan()
       expect(items.map((item) => item.media.audioFiles.length)).to.deep.equal([2, 0])
       expect(getChapters(items[0])).to.have.length(2)
-      expect(items.map((item) => item.extraData.epubAudioVersion)).to.deep.equal([1, 1])
+      expect(items.map((item) => item.extraData.epubAudioVersion)).to.deep.equal([2, 2])
 
       const needsScan = sinon.spy(EpubAudioScanner, 'needsScan')
       await scan()
@@ -160,7 +189,7 @@ describe('Books with the audio in the epub', () => {
       const [failed] = await getItems()
       expect([failed.media.audioFiles.length, failed.extraData.epubAudioVersion]).to.deep.equal([0, undefined])
       const [item] = await scan()
-      expect([item.media.audioFiles.length, item.extraData.epubAudioVersion]).to.deep.equal([2, 1])
+      expect([item.media.audioFiles.length, item.extraData.epubAudioVersion]).to.deep.equal([2, 2])
     })
 
     it('uses the epub when an audio file next to it is not valid', async () => {
@@ -316,7 +345,7 @@ describe('Books with the audio in the epub', () => {
       expect([during.media.audioFiles.length, during.media.ebookFile?.ebookFormat, during.isMissing]).to.deep.equal([2, 'epub', false])
       Logger.error.resetHistory()
       const [after] = await scan()
-      expect([after.media.audioFiles.length, after.media.chapters.length, after.extraData.epubAudioVersion]).to.deep.equal([2, 2, 1])
+      expect([after.media.audioFiles.length, after.media.chapters.length, after.extraData.epubAudioVersion]).to.deep.equal([2, 2, 2])
     })
 
     it('stops using an epub without audio when the setting is turned on', async () => {

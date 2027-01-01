@@ -6,13 +6,15 @@ const { LRUCache } = require('lru-cache')
 const Logger = require('../Logger')
 const globals = require('./globals')
 const { getAudioMimeTypeFromExtname } = require('./fileUtils')
+const { getUnpackedAudio } = require('./epubAudioUnpacker')
 const { readEpubEntries, readEpubDocument, getEntryRange, isEncrypted, isStored } = require('./epubZip')
 
 /**
  * Read-along epubs (EPUB 3 media overlays) contain the whole audiobook. A book without audio files uses that audio as its tracks.
  *
  * Each of these tracks has a path inside the epub, e.g. `/books/Book.epub/Audio/01.mp4`, so it is unique like the path of any
- * other audio file. The audio is read from the epub, where it is a range of bytes. This needs audio that is stored uncompressed.
+ * other audio file. Audio that is stored uncompressed is read from the epub, where it is a range of bytes. Other audio is unpacked
+ * to the cache folder first.
  */
 
 /** More tracks than this is not an audiobook cut at its chapters, but e.g. one file for each sentence */
@@ -24,7 +26,8 @@ const TRACK_START_TOLERANCE = 10
  * @typedef EpubAudioTrack
  * @property {string} entryName - path in the epub
  * @property {string} filename - unique in the epub
- * @property {number} size
+ * @property {number} size - when not compressed
+ * @property {boolean} isCompressed - it has to be unpacked to play it
  *
  * @typedef EpubAudioChapter
  * @property {string} title
@@ -187,7 +190,6 @@ async function readEpubAudio(epubPath) {
     if (!entry) throw new Error(`"${name}" is missing`)
     if (!globals.SupportedAudioTypes.includes(Path.posix.extname(name).slice(1).toLowerCase())) throw new Error(`"${name}" is not a supported audio file`)
     if (isEncrypted(entry) || encryptedPaths.has(name)) throw new Error(`"${name}" is encrypted`)
-    if (!isStored(entry)) throw new Error(`"${name}" is compressed, which is not supported`)
   }
 
   // Clients name downloads after the file name, and match the text of the epub with it, so only change it when it is not unique
@@ -197,7 +199,8 @@ async function readEpubAudio(epubPath) {
   const tracks = entryNames.map((entryName) => ({
     entryName,
     filename: nameCounts[getNameKey(entryName)] === 1 ? Path.posix.basename(entryName) : entryName.replaceAll('/', '_'),
-    size: entries[entryName].size
+    size: entries[entryName].size,
+    isCompressed: !isStored(entries[entryName])
   }))
 
   const firstClips = new Map()
@@ -336,10 +339,10 @@ function getEpubChapters(epubChapters, audioFiles) {
 module.exports.getEpubChapters = getEpubChapters
 
 /**
- * Find the bytes of an audio file that is in an epub
+ * Find the bytes of an audio file that is in an epub. Unpacks it if needed.
  *
  * @param {string} path
- * @returns {Promise<{ filePath: string, start: number, end: number, mtime: Date }|null>} filePath is the epub. end is exclusive. null if the path is not in an epub.
+ * @returns {Promise<{ filePath: string, start: number, end: number, mtime: Date }|null>} filePath is the epub or an unpacked file. end is exclusive. null if the path is not in an epub.
  */
 async function resolveEpubAudio(path) {
   for (const match of path.matchAll(/\.epub(?=\/)/gi)) {
@@ -353,7 +356,7 @@ async function resolveEpubAudio(path) {
     const entry = entries[entryName]
     if (!entry) throw Object.assign(new Error(`File not found in epub "${path}"`), { code: 'ENOENT' })
 
-    if (!isStored(entry)) throw new Error(`"${entryName}" is compressed, which is not supported`)
+    if (!isStored(entry)) return { filePath: await getUnpackedAudio(epubPath, stats, entry), start: 0, end: entry.size, mtime: stats.mtime }
     return { filePath: epubPath, ...(await getEntryRange(epubPath, entry)), mtime: stats.mtime }
   }
   return null
@@ -391,7 +394,12 @@ async function sendEpubAudio(req, res, path, downloadFilename = null) {
   try {
     source = await resolveEpubAudio(path)
     if (!source) return false
-    handle = await fsPromises.open(source.filePath, 'r')
+    handle = await fsPromises.open(source.filePath, 'r').catch(async (error) => {
+      if (error.code !== 'ENOENT') throw error
+      // The cache was purged just now, so it has to be unpacked again
+      source = await resolveEpubAudio(path)
+      return fsPromises.open(source.filePath, 'r')
+    })
   } catch (error) {
     Logger.error(`[epubAudio] Failed to find audio "${path}"`, error)
     res.sendStatus(error.code === 'ENOENT' ? 404 : 500)

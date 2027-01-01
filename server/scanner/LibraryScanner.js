@@ -291,6 +291,10 @@ class LibraryScanner {
     // Author book count updates and empty authors/series cleanup after all items are processed
     await LibraryItemScanner.finalizeAuthorsAndSeriesFromScan(libraryScan.libraryId, libraryScan)
 
+    if (libraryScan.library.isBook) {
+      await EpubAudioScanner.removeUnusedAudio().catch((error) => Logger.error('[LibraryScanner] Failed to remove unused epub audio', error))
+    }
+
     libraryScan.addLog(LogLevel.INFO, `Scan completed. ${libraryScan.resultStats}`)
     return false
   }

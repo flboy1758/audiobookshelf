@@ -6,6 +6,7 @@ const Path = require('path')
 const sinon = require('sinon')
 const Logger = require('../../../server/Logger')
 const { getEpubAudio, getEpubChapters, resolveEpubAudio, getFfmpegInput, sendEpubAudio } = require('../../../server/utils/epubAudio')
+const { unpackEpubAudio, removeUnusedAudio } = require('../../../server/utils/epubAudioUnpacker')
 const { createFolder, removeFolder, createEpub } = require('../helpers/epub')
 
 describe('epubAudio', () => {
@@ -66,12 +67,6 @@ describe('epubAudio', () => {
       await createEpub(path, [{ audio: 'a b.mp3' }], { files: { 'META-INF/encryption.xml': '<encryption xmlns:enc="x"><enc:CipherReference URI="OEBPS/a%20b.mp3"/></encryption>' } })
       expect(await getEpubAudio(path)).to.equal(null)
       expect(Logger.warn.lastCall.args[0]).to.contain('is encrypted')
-    })
-
-    it('does not use audio that is compressed', async () => {
-      await createEpub(path, [{ audio: 'a.mp3' }], { compressed: true })
-      expect(await getEpubAudio(path)).to.equal(null)
-      expect(Logger.warn.lastCall.args[0]).to.contain('is compressed')
     })
 
     it('handles epubs without overlays, damaged epubs and folders', async () => {
@@ -169,6 +164,80 @@ describe('epubAudio', () => {
       expect(await read()).to.equal(content)
       await createEpub(path, [{ audio: 'Audio/é.mp4', content: 'changed' }])
       expect(await read()).to.equal('changed')
+    })
+
+    describe('that is compressed', () => {
+      const cacheFolder = () => Path.join(global.MetadataPath, 'cache', 'epub-audio')
+      const getFiles = () => fs.readdirSync(cacheFolder(), { recursive: true }).filter((name) => /\.\w+$/.test(name))
+      const audioPath = () => `${path}/OEBPS/Audio/é.mp4`
+      const tracks = async () => (await getEpubAudio(path)).tracks
+      const entryNames = async () => (await tracks()).map((track) => track.entryName)
+      let metadataPath
+
+      beforeEach(async () => {
+        metadataPath = global.MetadataPath
+        global.MetadataPath = Path.join(folder, 'metadata')
+        sinon.stub(Logger, 'info')
+        await createEpub(path, [{ audio: 'Audio/first.mp3' }, { audio: 'Audio/é.mp4', content }], { compressed: true })
+      })
+
+      afterEach(() => {
+        global.MetadataPath = metadataPath
+      })
+
+      it('is unpacked once, and sent like other audio', async () => {
+        expect((await tracks()).map((track) => track.isCompressed)).to.deep.equal([true, true])
+        expect(fs.existsSync(cacheFolder())).to.equal(false)
+
+        const [a, b] = await Promise.all([request(audioPath(), { headers: { Range: 'bytes=5-14' } }), request(audioPath())])
+        expect([a.status, a.headers['content-range'], a.body]).to.deep.equal([206, 'bytes 5-14/100000', '5678901234'])
+        expect([b.status, b.body === content]).to.deep.equal([200, true])
+        // Only the file that was requested
+        expect(getFiles()).to.have.length(1)
+        expect(await getFfmpegInput(audioPath())).to.match(/^subfile,,start,0,end,100000,,:.*\.mp4$/)
+      })
+
+      it('is unpacked again after it was removed or the epub changed', async () => {
+        await unpackEpubAudio(path, await entryNames())
+        const files = getFiles()
+        expect(files).to.have.length(2)
+        files.forEach((name) => fs.unlinkSync(Path.join(cacheFolder(), name)))
+        expect((await request(audioPath())).body === content).to.equal(true)
+
+        await createEpub(path, [{ audio: 'Audio/é.mp4', content: 'changed' }], { compressed: true })
+        expect((await request(audioPath())).body).to.equal('changed')
+        await unpackEpubAudio(path, await entryNames())
+        expect(getFiles()).to.have.length(1)
+      })
+
+      it('is not unpacked when there is not enough space or the epub is damaged', async () => {
+        sinon.stub(require('fs/promises'), 'statfs').resolves({ bavail: 1000, bsize: 4096 })
+        const error = await unpackEpubAudio(path, await entryNames()).catch((e) => e)
+        expect(error.message).to.contain('not enough free space')
+        expect(getFiles()).to.deep.equal([])
+        require('fs/promises').statfs.restore()
+
+        // Change bytes in the compressed audio
+        const bytes = fs.readFileSync(path)
+        const start = bytes.indexOf('OEBPS/Audio/é.mp4') + Buffer.byteLength('OEBPS/Audio/é.mp4') + 20
+        bytes.fill(0xff, start, start + 40)
+        fs.writeFileSync(path, bytes)
+        expect((await request(audioPath())).status).to.equal(500)
+        expect(getFiles()).to.deep.equal([])
+      })
+
+      it('is removed when it is no longer used, but not while a book is being scanned', async () => {
+        await unpackEpubAudio(path, await entryNames())
+        await removeUnusedAudio([])
+        expect(getFiles()).to.have.length(2)
+
+        const unpackedFolder = Path.join(cacheFolder(), fs.readdirSync(cacheFolder())[0])
+        fs.utimesSync(unpackedFolder, 1, 1)
+        await removeUnusedAudio([path])
+        expect(getFiles()).to.have.length(2)
+        await removeUnusedAudio([])
+        expect(fs.readdirSync(cacheFolder())).to.deep.equal([])
+      })
     })
 
     it('only handles paths in an epub file', async () => {

@@ -1,8 +1,11 @@
 const crypto = require('crypto')
 const Path = require('path')
+const sequelize = require('sequelize')
 const Logger = require('../Logger')
+const Database = require('../Database')
 const areEquivalent = require('../utils/areEquivalent')
 const { loadEpubAudio, getEpubAudio, getEpubChapters, isTemporaryError } = require('../utils/epubAudio')
+const { unpackEpubAudio, removeUnusedAudio } = require('../utils/epubAudioUnpacker')
 const AudioFileScanner = require('./AudioFileScanner')
 
 /**
@@ -14,7 +17,7 @@ const PROBE_BATCH_SIZE = 32
 /** Chapters embedded in audio files are rounded */
 const CHAPTER_TIME_TOLERANCE = 0.01
 /** Increase this when more epubs can be used for their audio, to check the existing ones again */
-const EPUB_AUDIO_VERSION = 1
+const EPUB_AUDIO_VERSION = 2
 
 /**
  * Makes the audio in the epub of a book its audio files. Only for books that have no audio files of their own.
@@ -98,6 +101,9 @@ class EpubAudioScanner {
       }
 
       const newTracks = tracks.filter((track) => !getUnchanged(track))
+      const compressedEntryNames = newTracks.filter((track) => track.isCompressed).map((track) => track.entryName)
+      if (compressedEntryNames.length) await unpackEpubAudio(epubPath, compressedEntryNames)
+
       const probedByEntry = new Map()
       for (let i = 0; i < newTracks.length; i += PROBE_BATCH_SIZE) {
         await Promise.all(
@@ -151,6 +157,19 @@ class EpubAudioScanner {
     // Tracks that are new in the epub go last
     if (editByEntry.size) included.sort((a, b) => (getEdit(a)?.index ?? tracks.length + 1) - (getEdit(b)?.index ?? tracks.length + 1))
     return [...excluded.map((track) => ({ ...track, index: -1, exclude: true, manuallyVerified: true })), ...included.map((track, i) => ({ ...track, index: i + 1, exclude: false, manuallyVerified: !!getEdit(track)?.manuallyVerified }))]
+  }
+
+  /**
+   * Remove the unpacked audio of books that were removed, or have audio files now
+   */
+  async removeUnusedAudio() {
+    const books = await Database.bookModel.findAll({
+      attributes: ['ebookFile'],
+      where: sequelize.where(sequelize.fn('instr', sequelize.col('audioFiles'), '"epubEntry"'), { [sequelize.Op.gt]: 0 }),
+      raw: true
+    })
+    const ebookFiles = books.map(({ ebookFile }) => (typeof ebookFile === 'string' ? JSON.parse(ebookFile) : ebookFile))
+    await removeUnusedAudio(ebookFiles.filter(Boolean).map((ebookFile) => ebookFile.metadata.path))
   }
 
   /**

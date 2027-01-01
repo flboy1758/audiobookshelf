@@ -1,10 +1,15 @@
+const fs = require('fs')
 const fsPromises = require('fs/promises')
+const zlib = require('zlib')
+const { Transform } = require('stream')
+const { pipeline } = require('stream/promises')
 const StreamZip = require('../libs/nodeStreamZip')
 
 const LOCAL_HEADER_SIZE = 30
 const LOCAL_HEADER_SIGNATURE = 0x04034b50
 const FLAG_ENCRYPTED = 0x1
 const METHOD_STORED = 0
+const METHOD_DEFLATED = 8
 
 /**
  * @typedef EpubEntry
@@ -70,6 +75,34 @@ async function getEntryRange(epubPath, entry) {
   }
 }
 module.exports.getEntryRange = getEntryRange
+
+/**
+ * Unpack a compressed file to a stream
+ *
+ * @param {string} epubPath
+ * @param {EpubEntry} entry
+ * @param {import('stream').Writable} output
+ * @throws when the file is damaged
+ */
+async function unpackEntry(epubPath, entry, output) {
+  if (entry.method !== METHOD_DEFLATED) throw new Error(`"${entry.name}" has an unsupported compression method`)
+
+  const { start, end } = await getEntryRange(epubPath, entry)
+  let size = 0
+  let crc = 0
+  const verify = new Transform({
+    transform(chunk, encoding, callback) {
+      size += chunk.length
+      crc = zlib.crc32(chunk, crc)
+      callback(null, chunk)
+    },
+    flush(callback) {
+      callback(size === entry.size && crc === entry.crc ? null : new Error(`"${entry.name}" is damaged`))
+    }
+  })
+  await pipeline(fs.createReadStream(epubPath, { start, end: end - 1 }), zlib.createInflateRaw(), verify, output)
+}
+module.exports.unpackEntry = unpackEntry
 
 /**
  * Read a text, timing or metadata file
