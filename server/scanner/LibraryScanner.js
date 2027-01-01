@@ -11,6 +11,7 @@ const { LogLevel, ScanResult } = require('../utils/constants')
 const libraryFilters = require('../utils/queries/libraryFilters')
 const TaskManager = require('../managers/TaskManager')
 const LibraryItemScanner = require('./LibraryItemScanner')
+const EpubAudioScanner = require('./EpubAudioScanner')
 const LibraryScan = require('./LibraryScan')
 const LibraryItemScanData = require('./LibraryItemScanData')
 const Task = require('../objects/Task')
@@ -203,8 +204,9 @@ class LibraryScanner {
       } else {
         libraryItemDataFound = libraryItemDataFound.filter((lidf) => lidf !== libraryItemData)
         let libraryItemDataUpdated = await libraryItemData.checkLibraryItemData(existingLibraryItem, libraryScan)
-        if (libraryItemDataUpdated || forceRescan) {
-          if (forceRescan || libraryItemData.hasLibraryFileChanges || libraryItemData.hasPathChange) {
+        const hasNewEpubAudio = !forceRescan && (await EpubAudioScanner.needsScan(existingLibraryItem, libraryItemData))
+        if (libraryItemDataUpdated || forceRescan || hasNewEpubAudio) {
+          if (forceRescan || hasNewEpubAudio || libraryItemData.hasLibraryFileChanges || libraryItemData.hasPathChange) {
             const { libraryItem, wasUpdated } = await LibraryItemScanner.rescanLibraryItemMedia(existingLibraryItem, libraryItemData, libraryScan.library.settings, libraryScan)
             if (!forceRescan || wasUpdated) {
               libraryScan.resultsUpdated++
@@ -317,6 +319,7 @@ class LibraryScanner {
     }
 
     const fileItems = await fileUtils.recurseFiles(folderPath)
+    if (library.settings.audiobooksOnly) await setHasEpubAudio(fileItems)
     const libraryItemGrouping = scanUtils.groupFileItemsIntoLibraryItemDirs(library.mediaType, fileItems, library.settings.audiobooksOnly)
 
     if (!Object.keys(libraryItemGrouping).length) {
@@ -415,6 +418,7 @@ class LibraryScanner {
       const folder = library.libraryFolders[0]
 
       const filePathItems = folderGroups[folderId].fileUpdates.map((fileUpdate) => fileUtils.getFilePathItemFromFileUpdate(fileUpdate))
+      if (library.settings?.audiobooksOnly) await setHasEpubAudio(filePathItems)
       const fileUpdateGroup = scanUtils.groupFileItemsIntoLibraryItemDirs(library.mediaType, filePathItems, !!library.settings?.audiobooksOnly, true)
 
       if (!Object.keys(fileUpdateGroup).length) {
@@ -610,7 +614,7 @@ class LibraryScanner {
           throw err
         }
         continue
-      } else if (library.settings.audiobooksOnly && !hasAudioFiles(fileUpdateGroup, itemDir)) {
+      } else if (library.settings.audiobooksOnly && !hasAudioFiles(fileUpdateGroup, itemDir) && !(await hasEpubAudio(fileUpdateGroup, itemDir, fullPath))) {
         Logger.debug(`[LibraryScanner] Folder update for relative path "${itemDir}" has no audio files`)
         continue
       } else if (!(await fs.pathExists(fullPath))) {
@@ -671,6 +675,33 @@ function ItemToFileInoMatch(libraryItem1, libraryItem2) {
 
 function ItemToItemInoMatch(libraryItem1, libraryItem2) {
   return libraryItem1.ino === libraryItem2.ino
+}
+
+/**
+ * @param {Record<string, string[]>} fileUpdateGroup
+ * @param {string} itemDir
+ * @param {string} fullPath - of the itemDir
+ * @returns {Promise<boolean>} true if one of the files is an epub with audio
+ */
+async function hasEpubAudio(fileUpdateGroup, itemDir, fullPath) {
+  const paths = isSingleMediaFile(fileUpdateGroup, itemDir) ? [fullPath] : fileUpdateGroup[itemDir].map((file) => Path.posix.join(fullPath, file))
+  for (const path of paths) {
+    if (await EpubAudioScanner.hasAudio(path)) return true
+  }
+  return false
+}
+
+/**
+ * Find the epubs that are audiobooks
+ *
+ * @param {import('../utils/fileUtils').FilePathItem[]} fileItems
+ */
+async function setHasEpubAudio(fileItems) {
+  for (const fileItem of fileItems) {
+    if (fileItem.extension?.toLowerCase() !== '.epub') continue
+    // The watcher also reports files that were removed, which can be the epub of an existing item
+    fileItem.hasEpubAudio = (await EpubAudioScanner.hasAudio(fileItem.fullpath)) || !(await fs.pathExists(fileItem.fullpath))
+  }
 }
 
 function hasAudioFiles(fileUpdateGroup, itemDir) {

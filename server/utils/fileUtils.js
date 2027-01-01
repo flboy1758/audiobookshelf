@@ -184,6 +184,7 @@ module.exports.shouldIgnoreFile = (path) => {
  * @property {string} fullpath - full path e.g. "/audiobooks/Author/Book/audiofile.m4b"
  * @property {string} extension - file extension e.g. ".m4b"
  * @property {number} deep - depth of file in directory (0 is file in folder root)
+ * @property {boolean} [hasEpubAudio] - set for epubs that are audiobooks, in libraries for audiobooks only
  */
 
 /**

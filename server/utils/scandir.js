@@ -46,9 +46,23 @@ module.exports.checkFilepathIsAudioFile = checkFilepathIsAudioFile
  * @returns {Record<string,string[]>} map of files grouped into potential libarary item dirs
  */
 function groupFileItemsIntoLibraryItemDirs(mediaType, fileItems, audiobooksOnly, includeNonMediaFiles = false) {
+  // An epub with audio is an audiobook, unless it is next to the folders of other audiobooks, e.g. in the folder of an author.
+  //   Those would become part of its library item.
+  const parentDirsOfAudio = new Set()
+  if (fileItems.some((i) => i.hasEpubAudio)) {
+    for (const { extension, hasEpubAudio, reldirpath } of fileItems) {
+      if (!isMediaFile(mediaType, extension, audiobooksOnly) && !hasEpubAudio) continue
+      for (let end = reldirpath.lastIndexOf('/'); end > 0; end = reldirpath.lastIndexOf('/', end - 1)) parentDirsOfAudio.add(reldirpath.slice(0, end))
+    }
+  }
+  const isMediaItem = (item) => {
+    if (isMediaFile(mediaType, item.extension, audiobooksOnly)) return true
+    return !!item.hasEpubAudio && (!item.reldirpath || !parentDirsOfAudio.has(item.reldirpath))
+  }
+
   // Step 1: Filter out non-book-media files in root dir (with depth of 0)
   const itemsFiltered = fileItems.filter((i) => {
-    return i.deep > 0 || (mediaType === 'book' && isMediaFile(mediaType, i.extension, audiobooksOnly))
+    return i.deep > 0 || (mediaType === 'book' && isMediaItem(i))
   })
 
   // Step 2: Separate media files and other files
@@ -58,7 +72,7 @@ function groupFileItemsIntoLibraryItemDirs(mediaType, fileItems, audiobooksOnly,
   /** @type {import('./fileUtils').FilePathItem[]} */
   const otherFileItems = []
   itemsFiltered.forEach((item) => {
-    if (isMediaFile(mediaType, item.extension, audiobooksOnly) || (includeNonMediaFiles && isScannableNonMediaFile(item.extension))) {
+    if (isMediaItem(item) || (includeNonMediaFiles && isScannableNonMediaFile(item.extension))) {
       mediaFileItems.push(item)
     } else {
       otherFileItems.push(item)

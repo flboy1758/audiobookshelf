@@ -8,6 +8,7 @@ const Database = require('../Database')
 const { PlayMethod } = require('../utils/constants')
 const { getAudioMimeTypeFromExtname, encodeUriPath } = require('../utils/fileUtils')
 const zipHelpers = require('../utils/zipHelpers')
+const { sendEpubAudio } = require('../utils/epubAudio')
 
 const PlaybackSession = require('../objects/PlaybackSession')
 const ShareManager = require('../managers/ShareManager')
@@ -217,6 +218,8 @@ class ShareController {
       return res.status(404).send('Track not found')
     }
     const audioTrackPath = audioTrack.metadata.path
+
+    if (await sendEpubAudio(req, res, audioTrackPath)) return
 
     if (global.XAccel) {
       const encodedURI = encodeUriPath(global.XAccel + audioTrackPath)

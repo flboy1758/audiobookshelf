@@ -1,12 +1,17 @@
+const crypto = require('crypto')
 const Path = require('path')
+const fsPromises = require('fs/promises')
 const fs = require('../libs/fsExtra')
 const Logger = require('../Logger')
+const Database = require('../Database')
 const TaskManager = require('./TaskManager')
 const Task = require('../objects/Task')
 const ffmpegHelpers = require('../utils/ffmpegHelpers')
 const Ffmpeg = require('../libs/fluentFfmpeg')
 const SocketAuthority = require('../SocketAuthority')
-const { isWritable, copyToExisting } = require('../utils/fileUtils')
+const { isWritable, copyToExisting, filePathToPOSIX } = require('../utils/fileUtils')
+const Watcher = require('../Watcher')
+const LibraryItemScanner = require('../scanner/LibraryItemScanner')
 const TrackProgressMonitor = require('../objects/TrackProgressMonitor')
 
 /**
@@ -15,6 +20,45 @@ const TrackProgressMonitor = require('../objects/TrackProgressMonitor')
  * @property {string} channels
  * @property {string} bitrate
  */
+
+/**
+ * Rename a file, without replacing a file that has the new name
+ *
+ * @param {string} path
+ * @param {string} newPath
+ * @throws when there is a file with the new name
+ */
+async function renameToNew(path, newPath) {
+  try {
+    // Unlike a rename, this fails when the file exists, even if it was added just now
+    await fsPromises.link(path, newPath)
+  } catch (error) {
+    if (error.code === 'EEXIST') throw error
+    // Not every file system has hard links
+    if (await fs.pathExists(newPath)) throw new Error(`"${newPath}" already exists`)
+    await fsPromises.rename(path, newPath)
+    return
+  }
+  await fsPromises.unlink(path).catch((error) => Logger.warn(`[AbMergeManager] Failed to remove "${path}"`, error))
+}
+
+/**
+ * Move an epub to another folder. It can be a symbolic link that is relative to its folder.
+ *
+ * @param {string} path
+ * @param {string} newPath
+ */
+async function moveEpub(path, newPath) {
+  const stats = await fsPromises.lstat(path)
+  const target = stats.isSymbolicLink() ? await fsPromises.readlink(path) : null
+  if (await fs.pathExists(newPath)) throw new Error(`"${newPath}" already exists`)
+  if (target === null || Path.isAbsolute(target)) {
+    await fsPromises.rename(path, newPath)
+    return
+  }
+  await fsPromises.symlink(Path.relative(Path.dirname(newPath), Path.resolve(Path.dirname(path), target)), newPath)
+  await fsPromises.unlink(path)
+}
 
 class AbMergeManager {
   constructor() {
@@ -49,6 +93,47 @@ class AbMergeManager {
   }
 
   /**
+   * Get where to put the m4b. It replaces audio files, but an epub with audio is kept next to it.
+   * An epub in the root of the library folder is moved to a new folder with the m4b, because files in the root are separate items.
+   *
+   * @param {import('../models/LibraryItem')} libraryItem
+   * @returns {{ targetDir: string, targetFilename: string }}
+   */
+  getTarget(libraryItem) {
+    if (!libraryItem.isFile) return { targetDir: libraryItem.path, targetFilename: Path.basename(libraryItem.path) + '.m4b' }
+    const baseName = Path.basename(libraryItem.path, Path.extname(libraryItem.path))
+    const libraryItemDir = Path.dirname(libraryItem.path)
+    return { targetDir: libraryItem.media.hasEpubAudio ? Path.join(libraryItemDir, baseName) : libraryItemDir, targetFilename: baseName + '.m4b' }
+  }
+
+  /**
+   * Whether this is an m4b that was being copied when the server stopped
+   *
+   * @param {string} filename
+   * @returns {boolean}
+   */
+  isPartFile(filename) {
+    return /^\.abs-m4b-[0-9a-f-]{36}\.tmp$/.test(filename)
+  }
+
+  /**
+   * Check that making an m4b from an epub does not overwrite anything
+   *
+   * @param {import('../models/LibraryItem')} libraryItem
+   * @returns {Promise<string|null>} error message
+   */
+  async getTargetError(libraryItem) {
+    if (!libraryItem.media.hasEpubAudio) return null
+    const { targetDir, targetFilename } = this.getTarget(libraryItem)
+    if (await fs.pathExists(Path.join(targetDir, targetFilename))) return `"${targetFilename}" already exists`
+    if (!libraryItem.isFile) return null
+
+    // The folder can be another book, unless it is only left over because the server stopped while adding the m4b
+    const files = await fsPromises.readdir(targetDir).catch((error) => (error.code === 'ENOENT' ? [] : [error.code]))
+    return files.some((file) => !this.isPartFile(file)) ? `"${Path.basename(targetDir)}" already exists` : null
+  }
+
+  /**
    *
    * @param {string} userId
    * @param {import('../models/LibraryItem')} libraryItem
@@ -57,8 +142,7 @@ class AbMergeManager {
   async startAudiobookMerge(userId, libraryItem, options = {}) {
     const task = new Task()
 
-    const audiobookBaseName = libraryItem.isFile ? Path.basename(libraryItem.path, Path.extname(libraryItem.path)) : Path.basename(libraryItem.path)
-    const targetFilename = audiobookBaseName + '.m4b'
+    const { targetDir, targetFilename } = this.getTarget(libraryItem)
     const itemCachePath = Path.join(this.itemsCacheDir, libraryItem.id)
     const tempFilepath = Path.join(itemCachePath, targetFilename)
     const ffmetadataPath = Path.join(itemCachePath, 'ffmetadata.txt')
@@ -71,7 +155,7 @@ class AbMergeManager {
       inos: libraryItem.media.includedAudioFiles.map((f) => f.ino),
       tempFilepath,
       targetFilename,
-      targetFilepath: Path.join(libraryItemDir, targetFilename),
+      targetFilepath: Path.join(targetDir, targetFilename),
       itemCachePath,
       ffmetadataObject: ffmpegHelpers.getFFMetadataObject(libraryItem, 1),
       chapters: libraryItem.media.chapters?.map((c) => ({ ...c })),
@@ -92,11 +176,12 @@ class AbMergeManager {
     }
     task.setData('encode-m4b', taskTitleString, taskDescriptionString, false, taskData)
     TaskManager.addTask(task)
+    // From here on, another encode of this item is refused
+    this.pendingTasks.push({
+      id: task.id,
+      task
+    })
     Logger.info(`Start m4b encode for ${libraryItem.id} - TaskId: ${task.id}`)
-
-    if (!(await fs.pathExists(taskData.itemCachePath))) {
-      await fs.mkdir(taskData.itemCachePath)
-    }
 
     this.runAudiobookMerge(libraryItem, task, options || {})
   }
@@ -120,6 +205,15 @@ class AbMergeManager {
       return
     }
 
+    try {
+      await fs.ensureDir(task.data.itemCachePath)
+    } catch (error) {
+      Logger.error(`[AbMergeManager] Failed to create folder "${task.data.itemCachePath}"`, error)
+      task.setFailed({ text: 'Failed to write metadata file', key: 'MessageTaskFailedToWriteMetadataFile' })
+      this.removeTask(task, true)
+      return
+    }
+
     // Create ffmetadata file
     if (!(await ffmpegHelpers.writeFFMetadataFile(task.data.ffmetadataObject, task.data.chapters, task.data.ffmetadataPath))) {
       Logger.error(`[AudioMetadataManager] Failed to write ffmetadata file for audiobook "${task.data.libraryItemId}"`)
@@ -132,10 +226,8 @@ class AbMergeManager {
       return
     }
 
-    this.pendingTasks.push({
-      id: task.id,
-      task
-    })
+    // Canceled before encoding started
+    if (task.isFinished) return
 
     const encodeFraction = 0.95
     const embedFraction = 1 - encodeFraction
@@ -200,6 +292,30 @@ class AbMergeManager {
       return
     }
 
+    if (libraryItem.media.hasEpubAudio) {
+      // Canceled just after encoding finished
+      if (task.isFinished) return
+      task.data.isAddingM4b = true
+      try {
+        await this.addM4bToEpub(libraryItem, task.data.tempFilepath, task.data.targetFilepath)
+        task.setFinished()
+      } catch (error) {
+        Logger.error(`[AbMergeManager] Failed to add m4b "${task.data.targetFilepath}"`, error)
+        const taskFailedString = {
+          text: 'Failed to move m4b file',
+          key: 'MessageTaskFailedToMoveM4bFile'
+        }
+        task.setFailed(taskFailedString)
+      }
+      // The task is still pending, so that a new encode does not use these files yet
+      for (const path of [task.data.tempFilepath, task.data.ffmetadataPath]) {
+        await fs.remove(path).catch((error) => Logger.error(`[AbMergeManager] Failed to remove "${path}"`, error))
+      }
+      await this.removeTask(task, false)
+      Logger.info(`[AbMergeManager] Ab task finished ${task.id}`)
+      return
+    }
+
     // Move library item tracks to cache
     for (const [index, trackPath] of task.data.originalTrackPaths.entries()) {
       const trackFilename = Path.basename(trackPath)
@@ -249,6 +365,73 @@ class AbMergeManager {
     task.setFinished()
     await this.removeTask(task, false)
     Logger.info(`[AbMergeManager] Ab task finished ${task.id}`)
+  }
+
+  /**
+   * Put an m4b that was made from an epub next to it, and scan the library item. The epub itself is never changed.
+   *
+   * If the server stops at any point, the next scan still finds one library item: the m4b has a name that scans ignore until
+   * the epub is in the same folder.
+   *
+   * @param {import('../models/LibraryItem')} libraryItem
+   * @param {string} m4bPath
+   * @param {string} targetPath
+   */
+  async addM4bToEpub(libraryItem, m4bPath, targetPath) {
+    // Encoding takes long enough for the files of the item to have changed
+    libraryItem = await Database.libraryItemModel.getExpandedById(libraryItem.id)
+    if (!libraryItem?.media?.hasEpubAudio) throw new Error('The audio of this item changed')
+    const { targetDir: currentTargetDir, targetFilename } = this.getTarget(libraryItem)
+    if (Path.join(currentTargetDir, targetFilename) !== targetPath) throw new Error('This item was moved')
+    const targetError = await this.getTargetError(libraryItem)
+    if (targetError) throw new Error(targetError)
+
+    const epubPath = libraryItem.media.ebookFile.metadata.path
+    const targetDir = Path.dirname(targetPath)
+    // Scans ignore this name
+    const partPath = Path.join(targetDir, `.abs-m4b-${crypto.randomUUID()}.tmp`)
+    const movedEpubPath = libraryItem.isFile ? Path.join(targetDir, Path.basename(epubPath)) : null
+    const epubStats = await fsPromises.stat(epubPath)
+
+    Watcher.addIgnoreDir(targetDir)
+    try {
+      const undo = []
+      try {
+        if (movedEpubPath) {
+          await fsPromises.mkdir(targetDir, { recursive: true })
+          // Only removes it when it is empty
+          undo.push(() => fsPromises.rmdir(targetDir))
+        }
+        for (const file of await fsPromises.readdir(targetDir)) {
+          if (this.isPartFile(file)) await fsPromises.rm(Path.join(targetDir, file), { force: true })
+        }
+
+        undo.push(() => fsPromises.rm(partPath, { force: true }))
+        await fsPromises.copyFile(m4bPath, partPath, fsPromises.constants.COPYFILE_EXCL)
+        // Give it the permissions of the epub. Not every file system or user can do this.
+        for (const path of movedEpubPath ? [targetDir, partPath] : [partPath]) await fsPromises.chown(path, epubStats.uid, epubStats.gid).catch(() => {})
+        await fsPromises.chmod(partPath, epubStats.mode & 0o666).catch(() => {})
+
+        if (movedEpubPath) {
+          await moveEpub(epubPath, movedEpubPath)
+          undo.push(() => moveEpub(movedEpubPath, epubPath))
+        }
+        await renameToNew(partPath, targetPath)
+      } catch (error) {
+        for (const step of undo.reverse()) {
+          await step().catch((undoError) => Logger.error(`[AbMergeManager] Failed to undo adding "${targetPath}"`, undoError))
+        }
+        throw error
+      }
+
+      // The m4b is in place. If this fails the next scan of the library finds it.
+      const updatedDetails = movedEpubPath ? { path: filePathToPOSIX(targetDir), relPath: Path.basename(targetDir), libraryFolderId: libraryItem.libraryFolderId, isFile: false } : null
+      await LibraryItemScanner.scanLibraryItem(libraryItem.id, updatedDetails).catch((error) => {
+        Logger.error(`[AbMergeManager] Failed to scan library item "${libraryItem.id}" after adding "${targetPath}"`, error)
+      })
+    } finally {
+      Watcher.removeIgnoreDir(targetDir)
+    }
   }
 
   /**

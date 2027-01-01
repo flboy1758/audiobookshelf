@@ -6,6 +6,7 @@ const fs = require('../libs/fsExtra')
 const Path = require('path')
 const Logger = require('../Logger')
 const { filePathToPOSIX, copyToExisting } = require('./fileUtils')
+const { getFfmpegInput, FFMPEG_CONCAT_OPTIONS } = require('./epubAudio')
 
 function escapeSingleQuotes(path) {
   // A ' within a quoted string is escaped with '\'' in ffmpeg (see https://www.ffmpeg.org/ffmpeg-utils.html#Quoting-and-escaping)
@@ -32,13 +33,14 @@ async function writeConcatFile(tracks, outputPath, startTime = 0) {
   }
 
   var tracksToInclude = tracks.filter((t) => t.index >= trackToStartWithIndex)
-  var trackPaths = tracksToInclude.map((t) => {
-    var line = "file '" + escapeSingleQuotes(t.metadata.path) + "'\n" + `duration ${t.duration}`
-    return line
-  })
-  var inputstr = trackPaths.join('\n\n')
 
   try {
+    const trackPaths = []
+    for (const t of tracksToInclude) {
+      trackPaths.push("file '" + escapeSingleQuotes(await getFfmpegInput(t.metadata.path)) + "'\n" + `duration ${t.duration}`)
+    }
+    const inputstr = trackPaths.join('\n\n')
+
     await fs.writeFile(outputPath, inputstr)
     return firstTrackStartTime
   } catch (error) {
@@ -51,10 +53,11 @@ module.exports.writeConcatFile = writeConcatFile
 async function extractCoverArt(filepath, outputpath) {
   var dirname = Path.dirname(outputpath)
   await fs.ensureDir(dirname)
+  const input = await getFfmpegInput(filepath).catch(() => filepath)
 
   return new Promise((resolve) => {
     /** @type {import('../libs/fluentFfmpeg/index').FfmpegCommand} */
-    var ffmpeg = Ffmpeg(filepath)
+    var ffmpeg = Ffmpeg(input)
     ffmpeg.addOption(['-map 0:v:0', '-frames:v 1'])
     ffmpeg.output(outputpath)
 
@@ -462,9 +465,9 @@ async function mergeAudioFiles(audioTracks, duration, itemCachePath, outputFileP
     if ((await writeConcatFile(audioTracks, concatFilePath)) == null) {
       throw new Error('Failed to write concat file')
     }
-    ffmpeg.input(concatFilePath).inputOptions(['-safe 0', '-f concat'])
+    ffmpeg.input(concatFilePath).inputOptions(['-safe 0', '-f concat', ...(audioTracks.some((t) => t.epubEntry) ? FFMPEG_CONCAT_OPTIONS : [])])
   } else {
-    ffmpeg.input(audioTracks[0].metadata.path).inputOptions(firstTrackIsM4b ? ['-f mp4'] : [])
+    ffmpeg.input(await getFfmpegInput(audioTracks[0].metadata.path)).inputOptions(firstTrackIsM4b ? ['-f mp4'] : [])
   }
 
   //const logLevel = process.env.NODE_ENV === 'production' ? 'error' : 'warning'

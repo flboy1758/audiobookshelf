@@ -65,6 +65,7 @@ const SocketAuthority = require('../SocketAuthority')
  * @property {ChapterObject[]} chapters
  * @property {Object} metaTags
  * @property {string} mimeType
+ * @property {string} [epubEntry] path in the epub when this is audio of the book's epub
  *
  * @typedef AudioTrackProperties
  * @property {string} title
@@ -265,6 +266,13 @@ class Book extends Model {
     return !!this.hasAudioTracks || !!this.ebookFile
   }
 
+  /**
+   * Whether the audio of this book is in its epub, because there are no audio files
+   */
+  get hasEpubAudio() {
+    return this.audioFiles.some((af) => af.epubEntry)
+  }
+
   get hasAudioTracks() {
     return !!this.includedAudioFiles.length
   }
@@ -329,7 +337,8 @@ class Book extends Model {
    */
   get size() {
     let total = 0
-    this.audioFiles.forEach((af) => (total += af.metadata.size))
+    // Audio in the epub is part of the size of the epub
+    this.audioFiles.filter((af) => !af.epubEntry).forEach((af) => (total += af.metadata.size))
     if (this.ebookFile) {
       total += this.ebookFile.metadata.size
     }

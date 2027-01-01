@@ -8,6 +8,7 @@ const Ffmpeg = require('../libs/fluentFfmpeg')
 
 const { secondsToTimestamp } = require('../utils/index')
 const { writeConcatFile } = require('../utils/ffmpegHelpers')
+const { FFMPEG_CONCAT_OPTIONS } = require('../utils/epubAudio')
 const { AudioMimeType } = require('../utils/constants')
 const hlsPlaylistGenerator = require('../utils/generators/hlsPlaylistGenerator')
 const AudioTrack = require('./files/AudioTrack')
@@ -251,6 +252,7 @@ class Stream extends EventEmitter {
     this.ffmpeg.inputOption('-seek_timestamp 1')
     this.ffmpeg.inputFormat('concat')
     this.ffmpeg.inputOption('-safe 0')
+    if (this.tracks.some((t) => t.epubEntry)) this.ffmpeg.inputOptions(FFMPEG_CONCAT_OPTIONS)
 
     if (adjustedStartTime > 0) {
       const shiftedStartTime = adjustedStartTime - trackStartTime

@@ -3,6 +3,7 @@ const Path = require('path')
 
 const Logger = require('../Logger')
 const { getAudioMimeTypeFromExtname } = require('../utils/fileUtils')
+const { sendEpubAudio } = require('../utils/epubAudio')
 const SocketAuthority = require('../SocketAuthority')
 const Database = require('../Database')
 
@@ -225,6 +226,8 @@ class RssFeedManager {
       res.sendStatus(404)
       return
     }
+    if (await sendEpubAudio(req, res, episodePath)) return
+
     // Express does not set the correct mimetype for m4b files so use our defined mimetypes if available
     const audioMimeType = getAudioMimeTypeFromExtname(Path.extname(episodePath))
     if (audioMimeType) {

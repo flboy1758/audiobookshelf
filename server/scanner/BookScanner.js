@@ -10,6 +10,7 @@ const { readTextFile, filePathToPOSIX, getFileTimestampsWithIno } = require('../
 const htmlSanitizer = require('../utils/htmlSanitizer')
 
 const AudioFileScanner = require('./AudioFileScanner')
+const EpubAudioScanner = require('./EpubAudioScanner')
 const Database = require('../Database')
 const SocketAuthority = require('../SocketAuthority')
 const BookFinder = require('../finders/BookFinder')
@@ -81,6 +82,11 @@ class BookScanner {
         [Database.seriesModel, 'bookSeries', 'createdAt', 'ASC']
       ]
     })
+
+    // Audio in the epub is not a library file, so leave it out until the ebook file is updated below
+    const previousAudioFiles = media.audioFiles
+    const previousEpubAudioFiles = previousAudioFiles.filter((af) => af.epubEntry)
+    if (previousEpubAudioFiles.length) media.audioFiles = previousAudioFiles.filter((af) => !af.epubEntry)
 
     let hasMediaChanges = libraryItemData.hasAudioFileChanges || libraryItemData.audioLibraryFiles.length !== media.audioFiles.length
     if (hasMediaChanges) {
@@ -175,7 +181,7 @@ class BookScanner {
     }
 
     // Check if ebook was removed
-    if (media.ebookFile && (librarySettings.audiobooksOnly || libraryItemData.checkEbookFileRemoved(media.ebookFile))) {
+    if (media.ebookFile && libraryItemData.checkEbookFileRemoved(media.ebookFile)) {
       media.ebookFile = null
       hasMediaChanges = true
     }
@@ -193,11 +199,15 @@ class BookScanner {
       }
     }
 
+    // Libraries for audiobooks only use epubs with audio. Checked after the update above, because the epub can have a new path.
+    if (media.ebookFile && librarySettings.audiobooksOnly && (await EpubAudioScanner.hasNoAudio(media.ebookFile.metadata.path))) {
+      media.ebookFile = null
+      hasMediaChanges = true
+    }
+
     // Check if ebook is not set and ebooks were found
-    if (!media.ebookFile && !librarySettings.audiobooksOnly && libraryItemData.ebookLibraryFiles.length) {
-      // Prefer to use an epub ebook then fallback to the first ebook found
-      let ebookLibraryFile = libraryItemData.ebookLibraryFiles.find((lf) => lf.metadata.ext.slice(1).toLowerCase() === 'epub')
-      if (!ebookLibraryFile) ebookLibraryFile = libraryItemData.ebookLibraryFiles[0]
+    let ebookLibraryFile = media.ebookFile ? null : await this.findEbookLibraryFile(libraryItemData, librarySettings)
+    if (ebookLibraryFile) {
       ebookLibraryFile = ebookLibraryFile.toJSON()
       // Ebook file is the same as library file except for additional `ebookFormat`
       ebookLibraryFile.ebookFormat = ebookLibraryFile.metadata.ext.slice(1).toLowerCase()
@@ -206,9 +216,24 @@ class BookScanner {
       hasMediaChanges = true
     }
 
+    // Use the audio in the epub if there are no audio files
+    const epubAudio = media.audioFiles.length ? { audioFiles: [], chapters: [], isComplete: true } : await EpubAudioScanner.scan(media.ebookFile, previousEpubAudioFiles, existingLibraryItem.extraData)
+    const epubAudioChanged = epubAudio.audioFiles !== previousEpubAudioFiles && (epubAudio.audioFiles.length > 0 || previousEpubAudioFiles.length > 0)
+    const epubAudioChanges = EpubAudioScanner.getChanges(media, previousAudioFiles, epubAudio, existingLibraryItem.extraData)
+    if (epubAudio.audioFiles.length) media.audioFiles = epubAudio.audioFiles
+    // The saved chapters have the times of the audio that was used before. Only keep them if they were edited.
+    const ignoreSavedChapters = epubAudioChanged && epubAudioChanges.replaceChapters
+    if (epubAudioChanged) {
+      libraryScan.addLog(LogLevel.INFO, epubAudio.audioFiles.length ? `Using ${epubAudio.audioFiles.length} audio tracks in the epub of book "${media.title}"` : `No longer using the audio in the epub of book "${media.title}"`)
+      media.duration = media.includedAudioFiles.reduce((total, af) => total + (af.duration || 0), 0)
+      media.changed('audioFiles', true)
+      hasMediaChanges = true
+    }
+
     const ebookFileScanData = await parseEbookMetadata.parse(media.ebookFile)
 
-    const bookMetadata = await this.getBookMetadataFromScanData(media.audioFiles, ebookFileScanData, libraryItemData, libraryScan, librarySettings, existingLibraryItem.id)
+    const bookMetadata = await this.getBookMetadataFromScanData(media.audioFiles, ebookFileScanData, libraryItemData, libraryScan, librarySettings, existingLibraryItem.id, { epubChapters: epubAudioChanged ? epubAudioChanges.chapters : epubAudio.chapters, ignoreSavedChapters })
+    if (ignoreSavedChapters && !bookMetadata.chapters?.length) media.chapters = []
     let authorsUpdated = false
     const bookAuthorsRemoved = []
     let seriesUpdated = false
@@ -390,7 +415,9 @@ class BookScanner {
     // If no cover then extract cover from audio file OR from ebook
     const libraryItemDir = existingLibraryItem.isFile ? null : existingLibraryItem.path
     if (!media.coverPath) {
-      let extractedCoverPath = await CoverManager.saveEmbeddedCoverArt(media.audioFiles, existingLibraryItem.id, libraryItemDir)
+      // The cover of the epub is better than the one in its audio
+      const audioFilesForCover = epubAudio.audioFiles.length && ebookFileScanData?.ebookCoverPath ? [] : media.audioFiles
+      let extractedCoverPath = await CoverManager.saveEmbeddedCoverArt(audioFilesForCover, existingLibraryItem.id, libraryItemDir)
       if (extractedCoverPath) {
         libraryScan.addLog(LogLevel.DEBUG, `Updating book "${bookMetadata.title}" extracted embedded cover art from audio file to path "${extractedCoverPath}"`)
         media.coverPath = extractedCoverPath
@@ -427,6 +454,14 @@ class BookScanner {
       await media.save()
       await this.saveMetadataFile(existingLibraryItem, libraryScan)
       libraryItemUpdated = global.ServerSettings.storeMetadataWithItem && !existingLibraryItem.isFile
+    }
+    if (epubAudioChanged) {
+      existingLibraryItem.extraData = EpubAudioScanner.setChecked(epubAudioChanges.extraData, epubAudio)
+      existingLibraryItem.changed('extraData', true)
+      libraryItemUpdated = true
+    } else {
+      const extraData = EpubAudioScanner.setChecked(existingLibraryItem.extraData, epubAudio)
+      if (!areEquivalent(extraData, existingLibraryItem.extraData || {})) await existingLibraryItem.update({ extraData }, { silent: true })
     }
 
     // If book has no audio files and no ebook then it is considered missing
@@ -471,6 +506,25 @@ class BookScanner {
   }
 
   /**
+   * Find the ebook file to use as the primary ebook. Prefers epubs with audio, then other epubs.
+   * Libraries for audiobooks only use epubs with audio.
+   *
+   * @param {import('./LibraryItemScanData')} libraryItemData
+   * @param {import('../models/Library').LibrarySettingsObject} librarySettings
+   * @returns {Promise<import('../models/LibraryItem').LibraryFileObject|null>}
+   */
+  async findEbookLibraryFile(libraryItemData, librarySettings) {
+    const epubLibraryFiles = libraryItemData.ebookLibraryFiles.filter((lf) => lf.metadata.ext.slice(1).toLowerCase() === 'epub')
+    if (librarySettings.audiobooksOnly || epubLibraryFiles.length > 1) {
+      for (const libraryFile of epubLibraryFiles) {
+        if (await EpubAudioScanner.hasAudio(libraryFile.metadata.path)) return libraryFile
+      }
+      if (librarySettings.audiobooksOnly) return null
+    }
+    return epubLibraryFiles[0] || libraryItemData.ebookLibraryFiles[0] || null
+  }
+
+  /**
    *
    * @param {import('./LibraryItemScanData')} libraryItemData
    * @param {import('../models/Library').LibrarySettingsObject} librarySettings
@@ -482,8 +536,7 @@ class BookScanner {
     let scannedAudioFiles = await AudioFileScanner.executeMediaFileScans(libraryItemData.mediaType, libraryItemData, libraryItemData.audioLibraryFiles)
     scannedAudioFiles = AudioFileScanner.runSmartTrackOrder(libraryItemData.relPath, scannedAudioFiles)
 
-    // Find ebook file (prefer epub)
-    let ebookLibraryFile = librarySettings.audiobooksOnly ? null : libraryItemData.ebookLibraryFiles.find((lf) => lf.metadata.ext.slice(1).toLowerCase() === 'epub') || libraryItemData.ebookLibraryFiles[0]
+    let ebookLibraryFile = await this.findEbookLibraryFile(libraryItemData, librarySettings)
 
     // Do not add library items that have no valid audio files and no ebook file
     if (!ebookLibraryFile && !scannedAudioFiles.length) {
@@ -498,7 +551,14 @@ class BookScanner {
       ebookFileScanData = await parseEbookMetadata.parse(ebookLibraryFile)
     }
 
-    const bookMetadata = await this.getBookMetadataFromScanData(scannedAudioFiles, ebookFileScanData, libraryItemData, libraryScan, librarySettings)
+    // Use the audio in the epub if there are no audio files
+    const epubAudio = scannedAudioFiles.length ? { audioFiles: [], chapters: [], isComplete: true } : await EpubAudioScanner.scan(ebookLibraryFile)
+    if (epubAudio.audioFiles.length) {
+      libraryScan.addLog(LogLevel.INFO, `Using ${epubAudio.audioFiles.length} audio tracks in the epub "${libraryItemData.relPath}"`)
+      scannedAudioFiles = epubAudio.audioFiles
+    }
+
+    const bookMetadata = await this.getBookMetadataFromScanData(scannedAudioFiles, ebookFileScanData, libraryItemData, libraryScan, librarySettings, null, { epubChapters: epubAudio.chapters })
     bookMetadata.explicit = !!bookMetadata.explicit // Ensure boolean
     bookMetadata.abridged = !!bookMetadata.abridged // Ensure boolean
 
@@ -579,7 +639,7 @@ class BookScanner {
     libraryItemObj.id = uuidv4() // Generate library item id ahead of time to use for saving extracted cover image
     libraryItemObj.isMissing = false
     libraryItemObj.isInvalid = false
-    libraryItemObj.extraData = {}
+    libraryItemObj.extraData = EpubAudioScanner.setChecked(epubAudio.chapters.length ? { epubChapters: epubAudio.chapters } : {}, epubAudio)
     libraryItemObj.title = bookMetadata.title
     libraryItemObj.titleIgnorePrefix = getTitleIgnorePrefix(bookMetadata.title)
     libraryItemObj.authorNamesFirstLast = bookMetadata.authors.join(', ')
@@ -595,7 +655,9 @@ class BookScanner {
     // If cover was not found in folder then check embedded covers in audio files OR ebook file
     const libraryItemDir = libraryItemObj.isFile ? null : libraryItemObj.path
     if (!bookObject.coverPath) {
-      let extractedCoverPath = await CoverManager.saveEmbeddedCoverArt(scannedAudioFiles, libraryItemObj.id, libraryItemDir)
+      // The cover of the epub is better than the one in its audio
+      const audioFilesForCover = epubAudio.audioFiles.length && ebookFileScanData?.ebookCoverPath ? [] : scannedAudioFiles
+      let extractedCoverPath = await CoverManager.saveEmbeddedCoverArt(audioFilesForCover, libraryItemObj.id, libraryItemDir)
       if (extractedCoverPath) {
         libraryScan.addLog(LogLevel.DEBUG, `Extracted embedded cover from audio file at "${extractedCoverPath}" for book "${bookObject.title}"`)
         bookObject.coverPath = extractedCoverPath
@@ -702,9 +764,10 @@ class BookScanner {
    * @param {LibraryScan} libraryScan
    * @param {import('../models/Library').LibrarySettingsObject} librarySettings
    * @param {string} [existingLibraryItemId]
+   * @param {{ epubChapters?: import('../models/Book').ChapterObject[], ignoreSavedChapters?: boolean }} [options]
    * @returns {Promise<BookMetadataObject>}
    */
-  async getBookMetadataFromScanData(audioFiles, ebookFileScanData, libraryItemData, libraryScan, librarySettings, existingLibraryItemId = null) {
+  async getBookMetadataFromScanData(audioFiles, ebookFileScanData, libraryItemData, libraryScan, librarySettings, existingLibraryItemId = null, options = {}) {
     // First set book metadata from folder/file names
     const bookMetadata = {
       title: libraryItemData.mediaMetadata.title, // required
@@ -727,7 +790,7 @@ class BookScanner {
       coverPath: undefined
     }
 
-    const bookMetadataSourceHandler = new BookScanner.BookMetadataSourceHandler(bookMetadata, audioFiles, ebookFileScanData, libraryItemData, libraryScan, existingLibraryItemId)
+    const bookMetadataSourceHandler = new BookScanner.BookMetadataSourceHandler(bookMetadata, audioFiles, ebookFileScanData, libraryItemData, libraryScan, existingLibraryItemId, options)
     const metadataPrecedence = librarySettings.metadataPrecedence || Database.libraryModel.defaultMetadataPrecedence
     libraryScan.addLog(LogLevel.DEBUG, `"${bookMetadata.title}" Getting metadata with precedence [${metadataPrecedence.join(', ')}]`)
     for (const metadataSource of metadataPrecedence) {
@@ -771,14 +834,16 @@ class BookScanner {
      * @param {import('./LibraryItemScanData')} libraryItemData
      * @param {LibraryScan} libraryScan
      * @param {string} existingLibraryItemId
+     * @param {{ epubChapters?: import('../models/Book').ChapterObject[], ignoreSavedChapters?: boolean }} [options]
      */
-    constructor(bookMetadata, audioFiles, ebookFileScanData, libraryItemData, libraryScan, existingLibraryItemId) {
+    constructor(bookMetadata, audioFiles, ebookFileScanData, libraryItemData, libraryScan, existingLibraryItemId, options = {}) {
       this.bookMetadata = bookMetadata
       this.audioFiles = audioFiles
       this.ebookFileScanData = ebookFileScanData
       this.libraryItemData = libraryItemData
       this.libraryScan = libraryScan
       this.existingLibraryItemId = existingLibraryItemId
+      this.options = options
     }
 
     /**
@@ -792,7 +857,8 @@ class BookScanner {
      * Metadata from audio file meta tags OR metadata from ebook file
      */
     audioMetatags() {
-      if (this.audioFiles.length) {
+      const isEpubAudio = !!this.audioFiles[0]?.epubEntry
+      if (this.audioFiles.length && !isEpubAudio) {
         // Modifies bookMetadata with metadata mapped from audio file meta tags
         const bookTitle = this.bookMetadata.title || this.libraryItemData.mediaMetadata.title
         AudioFileScanner.setBookMetadataFromAudioMetaTags(bookTitle, this.audioFiles, this.bookMetadata, this.libraryScan)
@@ -824,7 +890,21 @@ class BookScanner {
           }
         }
       }
+      if (isEpubAudio) this.setMissingMetadataFromEpubAudio()
       return null
+    }
+
+    /**
+     * The epub describes its audio, so the meta tags are only used for what it does not have. This is often the narrator.
+     */
+    setMissingMetadataFromEpubAudio() {
+      const audioMetadata = {}
+      AudioFileScanner.setBookMetadataFromAudioMetaTags(this.bookMetadata.title, this.audioFiles, audioMetadata, this.libraryScan)
+      for (const key in audioMetadata) {
+        const value = this.bookMetadata[key]
+        if (!value || (Array.isArray(value) && !value.length)) this.bookMetadata[key] = audioMetadata[key]
+      }
+      this.bookMetadata.chapters = this.options.epubChapters || []
     }
 
     /**
@@ -868,7 +948,9 @@ class BookScanner {
      */
     async absMetadata() {
       // If metadata.json use this for metadata
+      const { chapters } = this.bookMetadata
       await AbsMetadataFileScanner.scanBookMetadataFile(this.libraryScan, this.libraryItemData, this.bookMetadata, this.existingLibraryItemId)
+      if (this.options.ignoreSavedChapters) this.bookMetadata.chapters = chapters
     }
   }
 

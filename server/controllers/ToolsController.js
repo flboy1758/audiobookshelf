@@ -42,6 +42,12 @@ class ToolsController {
       return res.status(400).send('Invalid audiobook: no audio tracks')
     }
 
+    const targetError = await this.abMergeManager.getTargetError(req.libraryItem)
+    if (targetError) {
+      Logger.error(`[ToolsController] encodeM4b: ${targetError}`)
+      return res.status(400).send(targetError)
+    }
+
     if (this.abMergeManager.getPendingTaskByLibraryItemId(req.libraryItem.id)) {
       Logger.error(`[MiscController] encodeM4b: Audiobook ${req.params.id} is already processing`)
       return res.status(400).send('Audiobook is already processing')
@@ -67,6 +73,10 @@ class ToolsController {
     const workerTask = this.abMergeManager.getPendingTaskByLibraryItemId(req.params.id)
     if (!workerTask) return res.sendStatus(404)
 
+    if (workerTask.task.data.isAddingM4b) {
+      return res.status(400).send('The M4B is finished and is being added to the library')
+    }
+
     this.abMergeManager.cancelEncode(workerTask.task)
 
     res.sendStatus(200)
@@ -85,6 +95,11 @@ class ToolsController {
     if (req.libraryItem.isMissing || !req.libraryItem.hasAudioTracks || !req.libraryItem.isBook) {
       Logger.error(`[ToolsController] Invalid library item`)
       return res.sendStatus(400)
+    }
+
+    if (req.libraryItem.media.hasEpubAudio) {
+      Logger.error(`[ToolsController] Cannot embed metadata in the audio of an epub (${req.libraryItem.id})`)
+      return res.status(400).send('Metadata cannot be embedded in the audio of an EPUB. Make an M4B first.')
     }
 
     if (this.audioMetadataManager.getIsLibraryItemQueuedOrProcessing(req.libraryItem.id)) {
@@ -132,6 +147,11 @@ class ToolsController {
       if (libraryItem.isMissing || !libraryItem.hasAudioTracks || !libraryItem.isBook) {
         Logger.error(`[ToolsController] Batch embed invalid library item (${libraryItemId})`)
         return res.sendStatus(400)
+      }
+
+      if (libraryItem.media.hasEpubAudio) {
+        Logger.error(`[ToolsController] Batch embed cannot embed metadata in the audio of an epub (${libraryItemId})`)
+        return res.status(400).send(`Metadata cannot be embedded in the audio of an EPUB: "${libraryItem.media.title}"`)
       }
 
       if (this.audioMetadataManager.getIsLibraryItemQueuedOrProcessing(libraryItemId)) {

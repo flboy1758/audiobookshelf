@@ -10,12 +10,15 @@ const Database = require('../Database')
 
 const zipHelpers = require('../utils/zipHelpers')
 const { getEpubWithoutOverlayAudio } = require('../utils/epubHelpers')
+const { sendEpubAudio } = require('../utils/epubAudio')
 const { reqSupportsWebp, clampPositiveInt, isUUID } = require('../utils/index')
 const globals = require('../utils/globals')
 const { ScanResult, AudioMimeType } = require('../utils/constants')
 const { getAudioMimeTypeFromExtname, encodeUriPath } = require('../utils/fileUtils')
 const LibraryItemScanner = require('../scanner/LibraryItemScanner')
 const AudioFileScanner = require('../scanner/AudioFileScanner')
+const EpubAudioScanner = require('../scanner/EpubAudioScanner')
+const LibraryFile = require('../objects/files/LibraryFile')
 const Scanner = require('../scanner/Scanner')
 
 const RssFeedManager = require('../managers/RssFeedManager')
@@ -1040,6 +1043,8 @@ class LibraryItemController {
    */
   async getLibraryFile(req, res) {
     const libraryFile = req.libraryFile
+    if (await sendEpubAudio(req, res, libraryFile.metadata.path)) return
+
     const extname = Path.extname(libraryFile.metadata.path)
     const audioMimeType = getAudioMimeTypeFromExtname(extname)
 
@@ -1070,6 +1075,11 @@ class LibraryItemController {
   async deleteLibraryFile(req, res) {
     const libraryFile = req.libraryFile
 
+    if (req.libraryItem.getAudioFileWithIno(req.params.fileid)?.epubEntry) {
+      Logger.warn(`[LibraryItemController] Audio "${libraryFile.metadata.path}" can not be deleted because it is in the ebook file`)
+      return res.status(400).send('This audio is in the ebook file and can not be deleted separately')
+    }
+
     Logger.info(`[LibraryItemController] User "${req.user.username}" requested file delete at "${libraryFile.metadata.path}"`)
 
     await fs.remove(libraryFile.metadata.path).catch((error) => {
@@ -1079,7 +1089,9 @@ class LibraryItemController {
     req.libraryItem.libraryFiles = req.libraryItem.libraryFiles.filter((lf) => lf.ino !== req.params.fileid)
     req.libraryItem.changed('libraryFiles', true)
 
+    let epubAudioChanged = false
     if (req.libraryItem.isBook) {
+      const previousAudioFiles = req.libraryItem.media.audioFiles
       if (req.libraryItem.media.audioFiles.some((af) => af.ino === req.params.fileid)) {
         req.libraryItem.media.audioFiles = req.libraryItem.media.audioFiles.filter((af) => af.ino !== req.params.fileid)
         req.libraryItem.media.changed('audioFiles', true)
@@ -1087,6 +1099,7 @@ class LibraryItemController {
         req.libraryItem.media.ebookFile = null
         req.libraryItem.media.changed('ebookFile', true)
       }
+      epubAudioChanged = await EpubAudioScanner.updateLibraryItem(req.libraryItem, previousAudioFiles)
       if (!req.libraryItem.media.hasMediaFiles) {
         req.libraryItem.isMissing = true
       }
@@ -1116,6 +1129,8 @@ class LibraryItemController {
     }
 
     await req.libraryItem.save()
+    // The chapters are saved in the metadata file too
+    if (epubAudioChanged) await req.libraryItem.saveMetadataFile()
 
     SocketAuthority.libraryItemEmitter('item_updated', req.libraryItem)
     res.sendStatus(200)
@@ -1143,6 +1158,7 @@ class LibraryItemController {
     Logger.info(`[LibraryItemController] User "${req.user.username}" requested download for item "${req.libraryItem.media.title}" file at "${libraryFile.metadata.path}"`)
 
     if (await LibraryItemController.sendEpubWithoutOverlayAudio(req, res, libraryFile.metadata.path, libraryFile.metadata.filename)) return
+    if (await sendEpubAudio(req, res, libraryFile.metadata.path, libraryFile.metadata.filename)) return
 
     if (global.XAccel) {
       const encodedURI = encodeUriPath(global.XAccel + libraryFile.metadata.path)
@@ -1261,6 +1277,7 @@ class LibraryItemController {
 
     req.libraryItem.media.ebookFile = primaryEbookFile
     req.libraryItem.media.changed('ebookFile', true)
+    const epubAudioChanged = await EpubAudioScanner.updateLibraryItem(req.libraryItem, req.libraryItem.media.audioFiles)
     await req.libraryItem.media.save()
 
     req.libraryItem.libraryFiles = req.libraryItem.libraryFiles.map((lf) => {
@@ -1274,6 +1291,7 @@ class LibraryItemController {
     req.libraryItem.isMissing = !req.libraryItem.media.hasMediaFiles
 
     await req.libraryItem.save()
+    if (epubAudioChanged) await req.libraryItem.saveMetadataFile()
 
     SocketAuthority.libraryItemEmitter('item_updated', req.libraryItem)
     res.sendStatus(200)
@@ -1297,6 +1315,11 @@ class LibraryItemController {
     // For library file routes, get the library file
     if (req.params.fileid) {
       req.libraryFile = req.libraryItem.getLibraryFileWithIno(req.params.fileid)
+      if (!req.libraryFile) {
+        // Audio in an epub is not a library file, but is requested like the audio files of other books
+        const audioFile = req.libraryItem.getAudioFileWithIno(req.params.fileid)
+        if (audioFile?.epubEntry) req.libraryFile = new LibraryFile(audioFile)
+      }
       if (!req.libraryFile) {
         Logger.error(`[LibraryItemController] Library file "${req.params.fileid}" does not exist for library item`)
         return res.sendStatus(404)

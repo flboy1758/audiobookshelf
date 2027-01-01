@@ -35,6 +35,9 @@ class AudioFile {
     this.exclude = false
     this.error = null
 
+    /** @type {string|null} path in the epub when this is audio of the book's epub, see utils/epubAudio.js */
+    this.epubEntry = null
+
     if (data) {
       this.construct(data)
     }
@@ -65,7 +68,8 @@ class AudioFile {
       chapters: this.chapters,
       embeddedCoverArt: this.embeddedCoverArt,
       metaTags: this.metaTags?.toJSON() || {},
-      mimeType: this.mimeType
+      mimeType: this.mimeType,
+      ...(this.epubEntry ? { epubEntry: this.epubEntry } : {})
     }
   }
 
@@ -78,6 +82,7 @@ class AudioFile {
     this.manuallyVerified = !!data.manuallyVerified
     this.exclude = !!data.exclude
     this.error = data.error || null
+    this.epubEntry = data.epubEntry || null
 
     this.trackNumFromMeta = data.trackNumFromMeta
     this.discNumFromMeta = data.discNumFromMeta

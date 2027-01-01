@@ -5,6 +5,7 @@ const Database = require('../Database')
 const { toNumber, isUUID } = require('../utils/index')
 const { getAudioMimeTypeFromExtname, encodeUriPath } = require('../utils/fileUtils')
 const { PlayMethod } = require('../utils/constants')
+const { sendEpubAudio } = require('../utils/epubAudio')
 
 const ShareManager = require('../managers/ShareManager')
 
@@ -314,6 +315,8 @@ class SessionController {
 
     const user = await Database.userModel.getUserById(playbackSession.userId)
     Logger.debug(`[SessionController] Serving audio track ${audioTrack.index} for session "${req.params.id}" belonging to user "${user.username}"`)
+
+    if (await sendEpubAudio(req, res, audioTrack.metadata.path)) return
 
     if (global.XAccel) {
       const encodedURI = encodeUriPath(global.XAccel + audioTrack.metadata.path)

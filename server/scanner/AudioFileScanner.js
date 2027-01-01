@@ -1,6 +1,7 @@
 const Path = require('path')
 const Logger = require('../Logger')
 const prober = require('../utils/prober')
+const { getFfmpegInput } = require('../utils/epubAudio')
 const { LogLevel } = require('../utils/constants')
 const { parseOverdriveMediaMarkersAsChapters } = require('../utils/parsers/parseOverdriveMediaMarkers')
 const parseNameString = require('../utils/parsers/parseNameString')
@@ -155,7 +156,7 @@ class AudioFileScanner {
    * @returns {Promise<AudioFile>}
    */
   async scan(mediaType, libraryFile, mediaMetadataFromScan) {
-    const probeData = await prober.probe(libraryFile.metadata.path)
+    const probeData = await prober.probe(await getFfmpegInput(libraryFile.metadata.path))
 
     if (probeData.error) {
       Logger.error(`[AudioFileScanner] ${probeData.error} : "${libraryFile.metadata.path}"`)
@@ -204,11 +205,17 @@ class AudioFileScanner {
   /**
    *
    * @param {string} audioFilePath
-   * @returns {object}
+   * @returns {Promise<object>}
    */
-  probeAudioFile(audioFilePath) {
+  async probeAudioFile(audioFilePath) {
     Logger.debug(`[AudioFileScanner] Running ffprobe for audio file at "${audioFilePath}"`)
-    return prober.rawProbe(audioFilePath)
+    try {
+      return await prober.rawProbe(await getFfmpegInput(audioFilePath))
+    } catch (error) {
+      // The epub that has this audio can be damaged or removed
+      Logger.error(`[AudioFileScanner] Failed to probe "${audioFilePath}"`, error)
+      return { error: error.message }
+    }
   }
 
   /**
